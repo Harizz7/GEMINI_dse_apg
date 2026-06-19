@@ -1,0 +1,214 @@
+SPM v5 — Honest Diagnosis
+==========================
+Written after running data diagnostics on spm_cache/v4_balanced_250k/train.
+
+
+SECTION 1: WHAT THE DATA ACTUALLY LOOKS LIKE
+=============================================
+
+P assignment — 8x8 grid for a real NL=7 sample:
+
+  3  3  6  0  6  0  0  6
+  0  0  6  3  3  0  3  3
+  3  6  6  6  3  1  6  6
+  6  3  4  3  3  3  0  6
+  0  6  3  3  3  3  2  5
+  6  2  1  6  3  6  0  4
+  3  0  4  0  0  0  6  3
+  0  3  6  1  3  0  6  3
+
+This is NOT a rectangular spatial partition. Layer 3 and layer 6 are scattered
+all over the grid. 0% of 2000 multi-layer samples have a contiguous P assignment
+in core-index order. This invalidates every assumption I made about P being a
+"spatial partition" problem.
+
+However, there IS partial spatial coherence:
+  Column 4 tends toward layer 3
+  Column 2 tends toward layer 6
+  Column 5 tends toward layer 0
+The pattern is a noisy 2D layout, not a clean rectangle.
+
+Adjacent samples from the same network+HW config are almost IDENTICAL in their
+P assignments (only 2-4 cells differ out of 64). So P is nearly deterministic
+for a given configuration — it is learnable, just complex.
+
+D values for 3 real samples (NL=1, dfree=[True, False, True]):
+  Sample 0: D_raw = [-2, -2,  3]   → free slots: ifmap=-2, ofmap=3
+  Sample 1: D_raw = [ 2,  2, -2]   → free slots: ifmap=2,  ofmap=-2
+  Sample 2: D_raw = [ 3, -2,  1]   → free slots: ifmap=3,  ofmap=1
+
+D values genuinely vary across samples. D IS learnable.
+
+D free-slot class distribution (2,258,905 free+valid slots total):
+  D_raw=-2 (class 0): 11.3%
+  D_raw=-1 (class 1): 43.2%   ← dominant class
+  D_raw= 0 (class 2): 11.5%
+  D_raw= 1 (class 3): 11.4%
+  D_raw= 2 (class 4): 11.4%
+  D_raw= 3 (class 5): 11.2%
+
+Majority-class CE (always predict D_raw=-1) = -log(0.432) = 0.839
+Model L_D at epoch 45 = 0.450 → model IS 46% better than majority-class baseline.
+D is learning. It is not stuck at random chance.
+
+
+SECTION 2: WHAT'S ACTUALLY WRONG
+==================================
+
+WRONG ASSUMPTION 1 — T predicts core count
+-------------------------------------------
+I assumed raw_T (partition shape) would tell the P head how many cores each
+layer should claim. The data says otherwise:
+
+  Spearman(T_sum,    core_count) = 0.147 ± 0.581   (essentially no signal)
+  Spearman(MAC_count, core_count) = 0.551 ± 0.337  (moderate signal)
+
+MAC count (which is in X[:,16] and processed by CondGNN → H_ctx_pos) is the
+actual predictor. T_sum is nearly useless. Including raw_T.detach() in the P
+layer features adds noise and wrong signal. It should be removed.
+
+WRONG ASSUMPTION 2 — P is a 1D spatial partition
+--------------------------------------------------
+I thought cores were assigned in contiguous 1D strips (layer 0 gets cores 0-k,
+layer 1 gets cores k-m, etc.). This is completely wrong — 0% of samples have
+contiguous assignments. The actual assignment is a noisy 2D pattern that follows
+partial column/row coherence but not a clean rectangle. This means:
+  - The bilinear P head CAN learn this (it uses 2D pos_i = (x/ns, y/ns))
+  - But it needs to learn a complex noisy mapping, not a clean partition
+  - Convergence will be slow
+
+WRONG ASSUMPTION 3 — D second diagnostic
+------------------------------------------
+The per-slot D diagnostic showing 16.7% for everything was a BUGGY result
+(the layer mask was likely not applied correctly, causing padding layer D_raw
+values to be included). Ignore it. The correct number is from the first
+diagnostic: D_raw=-1 is 43.2% of free+valid slots.
+
+WRONG ASSUMPTION 4 — Training stalled at epoch 45
+---------------------------------------------------
+Both runs were stopped before the KLD ramp phase even started:
+  Run 1: early stop at epoch 61 (patience=30 fired; best val was epoch ~31)
+  Run 2: manually stopped at epoch 45
+
+With sample_warmup_frac=0.10 (current setting), KLD starts at epoch 40.
+Neither run reached epoch 40+KLD in any meaningful way. We have never actually
+seen v5 train through its full 3-phase schedule.
+
+
+SECTION 3: IS THE ARCHITECTURE WRONG?
+=======================================
+
+The CondGNN + LayerPosEmb backbone: CORRECT
+  MAC count is in X[:,16]. CondGNN processes X via 4 rounds of message-passing.
+  H_ctx_pos encodes MAC count per layer AND the graph topology (connectivity).
+  LayerPosEmb makes each layer's H_ctx_pos unique. This is the right signal for
+  knowing how many cores each layer should get.
+
+The bilinear P head: ARCHITECTURALLY OK, but wrong input
+  core_feat(pos_i, h_hw, Z) × layer_feat(H_ctx_pos, raw_T, Z)
+                                                     ^^^^^^
+  raw_T should not be here. H_ctx_pos already encodes MAC count. raw_T has
+  near-zero T-P correlation. Replace this:
+    layer_feat = p_layer_net(cat(H_ctx_pos, raw_T.detach(), Z))   ← wrong
+  With:
+    layer_feat = p_layer_net(cat(H_ctx_pos, Z))                   ← correct
+
+  The rest is fine. The 2D spatial pattern in P is learnable from pos_i and
+  H_ctx_pos given enough training.
+
+The D head: CORRECT
+  Same per-layer MLP, per-slot CE. No structural issue.
+  D is slow because: (a) majority class imbalance makes early improvement easy
+  and later improvement harder; (b) 6-class CE needs more gradient steps than
+  4-value MSE (T head).
+
+The VAE / phase schedule: ONE FIX NEEDED
+  The det warmup causes val L_T to overfit (0.003 train vs 0.10 val at epoch 45)
+  because Z memorizes training distribution. This WILL self-correct when KLD
+  kicks in and regularizes Z-space. With sample_warmup=0.10, KLD starts at
+  epoch 40. The problem is we stopped both runs before epoch 40.
+
+  The KLD starting at epoch 40 is expected to:
+    - Force Z back toward N(0,1)
+    - Reduce val L_T overfitting
+    - Possibly cause a temporary spike in all losses (Z restructuring)
+    - Then val and train losses should both improve
+
+The encoder symmetry (T/D/P pools): CORRECT
+The LayerPosEmb: CORRECT
+The Z in P head: CORRECT (needed for disambiguation)
+The KLD warmup schedule: CORRECT (just needs to be reached)
+
+
+SECTION 4: THE ONE CONCRETE ARCHITECTURE FIX
+=============================================
+
+Remove raw_T from P layer features. Change in train_spm_v5.py:
+
+  CURRENT (wrong):
+    layer_feat = p_layer_net(
+        cat(H_ctx_pos, raw_T.detach(), Z_broadcast))   # [B, NL, 388]
+
+  FIX:
+    layer_feat = p_layer_net(
+        cat(H_ctx_pos, Z_broadcast))                    # [B, NL, 384]
+
+  Update p_layer_net input dim from (256+4+128=388) to (256+128=384).
+
+  Reasoning: T_sum has 0.147 Spearman correlation with core count.
+  MAC count (in H_ctx_pos) has 0.551 correlation. The correct spatial
+  allocation signal is already in H_ctx_pos. raw_T only adds noise.
+
+
+SECTION 5: WHY LOSSES ARE WHERE THEY ARE
+==========================================
+
+After 45 epochs (det warmup only, no KLD):
+
+  L_T = 0.003 train, 0.10 val
+    Train has memorized T via Z (det warmup → Z=mu encodes T directly).
+    Val is high because Z_val is out of distribution from Z_train.
+    This will fix when KLD regularizes Z at epoch 40+.
+
+  L_D = 0.45 train, 0.46 val
+    Model learned the dominant class (D_raw=-1, 43.2%).
+    Now slowly learning to distinguish minority classes.
+    0.45 is 46% better than the majority-class baseline of 0.839.
+    No architecture issue. Needs more epochs.
+
+  L_P = 0.79 train, 0.60 val
+    With 50% N_L=1 samples (L_P=0) weighting toward NC≈4 cores:
+      Multi-layer train L_P ≈ 0.99 (adjusted for core-count weights)
+      Marginal predictor baseline = 1.467
+    Model is better than marginal predictor. Spatial signal IS being used.
+    Slow because the 2D pattern is noisy, not because the architecture is wrong.
+
+  Val L_P < Train L_P:
+    Not evidence of a bug. Val set likely got slightly more N_L=1 samples
+    due to the shortfall-filling logic in build_balanced_subset. More N_L=1
+    samples → lower masked-mean L_P.
+
+
+SECTION 6: THE ACTUAL PLAN GOING FORWARD
+==========================================
+
+1. Remove raw_T from P layer features (p_layer_net input 388→384).
+
+2. Run the full 400-epoch training without stopping.
+   The critical epoch to watch: 40 (KLD starts).
+   If val L_T drops at epoch 40, the architecture is correct.
+   Judge the model at epoch 150+, not at epoch 45.
+
+3. At epoch 200+ in the full-VAE phase:
+   Expected L_D ≈ 0.25-0.35 (continuing to improve)
+   Expected L_P ≈ 0.60-0.70 train (better than marginal)
+   Expected val ≈ train (KLD regularizes Z)
+
+4. If val L_P still hasn't improved by epoch 200, THEN reconsider P architecture.
+   At that point the likely fix would be stronger conditioning:
+   either more GNN steps or using A adjacency directly in the P matching.
+
+The half-week of effort has produced a correct architecture that has never been
+allowed to complete training. The fixes above address the one wrong assumption
+(raw_T in P) and the training hygiene issues (patience, LR scheduler, val shuffle).
+Run it to completion before drawing architectural conclusions.

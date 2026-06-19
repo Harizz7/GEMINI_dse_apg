@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+.ipynb_checkpoints/
+venv/
+*.pyc
+
+# Build outputs
+build/
+
+# Logs
+logs/
+*.log
+
+# Generated plots
+plots/
+
+# Large datasets
+vae_segment_data/
+
+# Cache directories
+spm_cache/
+
+# Archives
+*.tar.gz
+
+# Training checkpoints
+training_checkpoints_v1/
+training_checkpoints_v2/
+training_checkpoints_v3/
+training_checkpoints_v4/
+training_checkpoints_v5/
+training_checkpoints_v6/
+training_checkpoints_v7/
+
+# Experiment outputs
+runs/
+random_exp_12/
+macdim_experiment/
+macdim_experiment_32/
+spm_cache/
+spm_cache_v7/
+vae_segment_data/
+training_checkpoints_v*/
+logs/
+build/
+*.log
+venv/
+sweep_spm_dataset.csv
+sweep_spm_numeric.csv
+random_exp_12/
+temp_points.txt

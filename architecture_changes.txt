@@ -1,0 +1,192 @@
+ARCHITECTURE CHANGES TO train_spm_v7.py
+========================================
+No cache rebuild needed. All arrays (including core_frac) already in spm_cache_v7.
+
+
+THE CORE PROBLEMS FIXED
+------------------------
+
+PROBLEM 1: T and P were causally decoupled
+T[l] = [b,c,h,w] determines how many cores layer l gets (tile product
+b*c*h*w proportional to core count), so core_frac[l] is a deterministic
+function of T across all layers. In original v7, core_frac was fed as an
+ORACLE from the cache into both TD decoder and P decoder:
+  - Model never learned to predict core_frac from T
+  - At inference, sampling a new T gave no valid core_frac to feed P
+  - Z_td and Z_p were completely decoupled; nothing enforced T/P consistency
+
+Fix: TDDecoder now PREDICTS core_frac via a log_tiles head (softmax over NL).
+PDecoder receives core_frac_PRED not oracle. L_P gradient backprops through
+core_frac_pred into the TD trunk, enforcing the causal chain end-to-end.
+
+PROBLEM 2: P collapse (same as v6)
+T loss is MSE on 4 floats — cheap, converges in ~20 epochs.
+P loss is CE over NL classes for NC cores — high variance, slow to get signal.
+With a shared Z and KLD starting at epoch 50, T filled Z first, then KLD
+compressed away the dimensions P hadn't claimed yet. P collapsed to
+majority-class prediction.
+
+Fix: Three changes to training dynamics:
+  (a) lambda_P ramps 0.5 -> 3.0 over first 80 epochs — increases P's pull
+      on Z as T stabilises, ensuring P claims Z dimensions during early training
+  (b) KLD delayed to start at epoch 80 (was epoch 50) — gives P 80 epochs
+      to claim Z dimensions before KLD compresses anything
+  (c) free_bits raised from 0.05 to 0.5 — protects P-relevant Z dimensions
+      from being zeroed out by KLD once it starts
+
+
+CHANGES (file: train_spm_v7.py)
+--------------------------------
+
+1. CONFIG
+   - Removed: "t_cf_dim": 5   (T augmented with core_frac — no longer needed)
+   - Added:   "lambda_cf": 1.0  (weight for core_frac MSE loss)
+
+2. TDEncoder
+   OLD: Three separate attention pools — pool_T(T+core_frac[5]), pool_D(D_enc[6]),
+        pool_H(H_ctx[256]) — concatenated after pooling.
+        Problem: pooling separately loses per-layer joint T/D/context signal.
+
+   NEW: ONE attention pool over cat(T[4], D_enc[6], H_ctx[256]) = 266-dim per layer.
+        The pool learns which layers matter based on their combined tiling+DRAM+context.
+        core_frac removed from encoder input (encoder should not see oracle core_frac).
+        in_dim: 266 → pool(64) → cat(h_hw[32]) → proj(96→256) → ResMLP → mu/logvar.
+
+3. PEncoder
+   OLD: Separate pools — pool_P(pos_i[2], layerno_norm[1]) and pool_H(H_ctx[256]).
+        Problem: encoder could not cross-reference core grid position with the
+        compute profile of the layer that core belongs to.
+
+   NEW: Per core, look up H_ctx[layerno[c]] — context vector of the assigned layer.
+        ONE pool over cat(pos_i[2], H_ctx_of_layer[256]) = 258-dim per core.
+        Each core's entry carries both grid position and layer compute profile jointly.
+        in_dim: 258 → pool(64) → cat(h_hw[32]) → proj(96→256) → ResMLP → Z_p.
+
+4. TDDecoder
+   OLD: Two separate trunks (256→128 each) for T and D. Received oracle core_frac
+        as input (+1 dim). Total: 4 MLP blocks, oracle dependency.
+
+   NEW: ONE shared trunk (352→256→128) → four lightweight heads:
+          t_head:         Linear(128→4) + sigmoid   → raw_T [NL,4]
+          d_id_head:      Linear(128→12)             → logits_D_id [NL,3,4]
+          d_ilv_head:     Linear(128→3)              → logits_D_ilv [NL,3]
+          log_tiles_head: Linear(128→1)              → log_tiles [NL]
+                          softmax(log_tiles, dim=NL) → core_frac_pred [NL]
+        Input: cat(H_ctx[256], Z_td[64], h_hw[32]) = 352-dim. No oracle core_frac.
+        Gradient from L_P flows back through core_frac_pred into this trunk.
+
+5. PDecoder
+   OLD: core_feat from cat(pos_i[2], h_hw[32], Z_p[64]) — h_hw added noise.
+        Received oracle core_frac in layer_feat.
+
+   NEW: core_feat from cat(pos_i[2], Z_p[64]) = 66-dim (h_hw dropped).
+        layer_feat receives core_frac_PRED from TDDecoder (not oracle).
+        logits_P = einsum(core_feat, layer_feat) / sqrt(p_match_dim) — unchanged.
+
+6. Predictor
+   OLD: 3-layer backbone 256→128→64 to produce 2 scalar outputs.
+   NEW: 2-layer backbone 128→64. Sufficient for scalar regression.
+
+7. SPMVAE.forward
+   - TDEncoder called with T (not T_cf), D_enc, H_ctx, h_hw
+   - PEncoder called with H_ctx, pos_i, layerno_gt, h_hw
+     (H_ctx lookup per core done inside encoder, no more p_enc_feat)
+   - TDDecoder called WITHOUT core_frac — returns core_frac_pred as 4th output
+   - PDecoder called with core_frac_pred instead of oracle core_frac
+   - Output dict gains: "core_frac_pred", "core_frac_gt"
+
+8. SPMLoss — structure
+   - Added L_cf = masked MSE(core_frac_pred, core_frac_gt) over valid layers
+   - L_cf tracked in return dict, totals, logging, tensorboard, plots
+
+9. SPMLoss — training dynamics (collapse prevention)
+   - free_bits_td: 0.05 → 0.5
+     Protects Z dimensions used by P from being zeroed by KLD. With only 0.05,
+     any dimension with KL < 0.05 nats gets penalized — P dimensions that are
+     slow to activate get pruned before they can be used.
+
+   - lambda_P ramp: 0.5 → 3.0 over first 80 epochs
+     T loss converges fast. Without ramping, T dominates the Z gradient
+     throughout training. The ramp increases P weight as T stabilises so P
+     claims Z dimensions before KLD starts.
+     Exposed as lambda_p_eff in logs and tensorboard so you can watch the ramp.
+
+   - KLD start: epoch 50 (25% of 200) → epoch 80 (40% of 200)
+     Gives P 80 epochs under the ramp to claim Z before KLD compresses anything.
+     KLD ramp then runs epochs 80→130 (25% of 200 = 50 epoch ramp, unchanged).
+
+10. Logging
+    - Log header and per-epoch row include lP column (effective lambda_P)
+    - Log header and per-epoch row include tr_cf / va_cf columns
+    - Overfit printout includes cf= field
+    - save_plots metrics list includes "L_cf"
+
+
+TRAINING SCHEDULE (200 epochs)
+-------------------------------
+Epoch   1-50:   det-warmup    Z=mu, no sampling, no KLD
+                              lambda_P ramps 0.50 → 1.75
+Epoch  51-80:   stochastic    sampling on, KLD still beta=0
+                              lambda_P ramps 1.75 → 3.00
+Epoch  81-130:  kld-ramp      beta anneals 0→1, free_bits=0.5 protects P dims
+                              lambda_P fixed at 3.00
+Epoch 131-200:  full-vae      beta=1, lambda_P=3.00
+
+
+FORWARD PASS SUMMARY
+---------------------
+h_hw  = HW_MLP(x_hw)                                        [B, 32]
+H_ctx = CondGNN(X, A)                                       [B, NL, 256]
+h_seg = masked_mean(H_ctx, layer_mask)                      [B, 256]
+
+Z_td, mu_td, logvar_td = TDEncoder(
+    H_ctx, T, D_enc, h_hw, layer_mask)                      [B, 64]  VAE
+
+Z_p = PEncoder(
+    H_ctx, pos_i, layerno_gt, h_hw, layer_mask, core_mask)  [B, 64]  det AE
+
+raw_T, logits_D_id, logits_D_ilv, core_frac_pred =
+    TDDecoder(Z_td, H_ctx, h_hw, layer_mask)
+
+logits_P = PDecoder(Z_p, H_ctx, pos_i, core_frac_pred, layer_mask)
+
+e_hat, d_hat = Predictor(Z_td.detach(), Z_p.detach(), h_seg, h_hw)
+
+
+LOSS TERMS
+----------
+L_T    = MSE(raw_T, T_norm)                   masked by layer_mask
+L_D    = BCE(logits_D_ilv, ilv_tgt)
+       + CE(logits_D_id, d_id_tgt)            masked by d_free
+L_cf   = MSE(core_frac_pred, core_frac_gt)    masked by layer_mask
+L_P    = weighted CE(logits_P, layerno_gt)     masked by core_mask, NL>1
+           weight ramps 0.5→3.0 over first 80 epochs
+L_pred = MSE(e_hat, e_norm) + MSE(d_hat, d_norm)
+L_KLD  = KLD(mu_td, logvar_td)  free_bits=0.5, beta warmup epochs 80→130
+
+total = lT*L_T + lD*L_D + lCf*L_cf + lambda_p_eff*L_P + pred_w*L_pred + beta*L_KLD
+
+
+WHY TWO Z SPACES
+----------------
+Z_td (VAE, KLD regularized): encodes per-layer decisions — T tiling and D DRAM.
+     KLD pushes toward smooth Gaussian → good for gradient-based search at inference.
+
+Z_p (deterministic AE, no KLD): encodes per-core placement — NC assignments.
+     KLD destroyed P information in earlier experiments (va_P jumped from 0.654
+     back to 0.758 the moment beta>0). Smoothness for inference comes from the
+     decoder MLP being continuous, not from a Gaussian prior.
+
+Merging into one Z risks repeating the v6 collapse: T/D (MSE on 4 floats) is
+far cheaper to encode than P (CE over NL classes for NC cores). The dual-Z
+design gives P its own dedicated 64 dimensions. The training schedule changes
+above (ramp + delayed KLD + free_bits) are what prevent collapse within Z_td.
+
+
+WHAT DOES NOT CHANGE
+--------------------
+- CondGNN: unchanged
+- Balanced subset builder: unchanged
+- Dataset / ArrayDataset / collate: unchanged
+- cache_root, checkpoint_dir, all CLI args: unchanged
+- Run command: python3 train_spm_v7.py --no-resume --cache-root spm_cache_v7
